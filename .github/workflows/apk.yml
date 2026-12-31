@@ -1,0 +1,173 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Make project
+        run: |
+          mkdir -p site
+          for z in *.zip; do [ -f "$z" ] && unzip -o "$z" -d site; done
+          [ -f site/index.html ] || cp index.html icon-512.png site/
+          mkdir -p app/src/main/assets app/src/main/java/com/kb/commstar app/src/main/res/drawable
+          cp site/index.html app/src/main/assets/
+          cp site/icon-512.png app/src/main/res/drawable/ic.png
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'CommunicationStar'
+          include ':app'
+          EOF
+          cat > app/build.gradle <<EOF
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.kb.commstar'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.kb.commstar'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode ${GITHUB_RUN_NUMBER}
+                  versionName '1.${GITHUB_RUN_NUMBER}'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+              <application android:label="Communication Star" android:icon="@drawable/ic"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/kb/commstar/MainActivity.java <<'EOF'
+          package com.kb.commstar;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.*;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private ValueCallback<Uri[]> picker;
+              private PermissionRequest micAsk;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  web = new WebView(this);
+                  web.setBackgroundColor(0xFF05050C);
+                  setContentView(web);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setAllowFileAccess(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          if (!r.isForMainFrame() || "file".equals(r.getUrl().getScheme())) return false;
+                          try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); } catch (Exception e) { }
+                          return true;
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (picker != null) picker.onReceiveValue(null);
+                          picker = cb;
+                          Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType("*/*");
+                          java.util.List<String> types = new java.util.ArrayList<>();
+                          for (String a : p.getAcceptTypes())
+                              for (String t : a.split(",")) if (t.contains("/")) types.add(t.trim());
+                          if (!types.isEmpty()) i.putExtra(Intent.EXTRA_MIME_TYPES, types.toArray(new String[0]));
+                          if (p.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                          try { startActivityForResult(i, 1); } catch (Exception e) { picker = null; return false; }
+                          return true;
+                      }
+                      @Override
+                      public void onPermissionRequest(PermissionRequest r) {
+                          for (String res : r.getResources()) {
+                              if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                                      r.grant(new String[]{res});
+                                  else { micAsk = r; requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 2); }
+                                  return;
+                              }
+                          }
+                          r.deny();
+                      }
+                  });
+                  web.loadUrl("file:///android_asset/index.html");
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+                  if (code != 2 || micAsk == null) return;
+                  if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED)
+                      micAsk.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                  else micAsk.deny();
+                  micAsk = null;
+              }
+
+              @Override
+              protected void onActivityResult(int code, int result, Intent data) {
+                  if (code != 1 || picker == null) return;
+                  Uri[] out = null;
+                  if (result == RESULT_OK && data != null) {
+                      if (data.getClipData() != null) {
+                          out = new Uri[data.getClipData().getItemCount()];
+                          for (int k = 0; k < out.length; k++) out[k] = data.getClipData().getItemAt(k).getUri();
+                      } else if (data.getData() != null) out = new Uri[]{data.getData()};
+                  }
+                  picker.onReceiveValue(out);
+                  picker = null;
+              }
+
+              @Override
+              public void onBackPressed() {
+                  web.evaluateJavascript("(function(){var m=document.querySelector('#modal');if(m){m.remove();return 1}"
+                          + "if(me()&&page!=='home'){page='home';render();return 1}return 0})()",
+                          v -> { if (!"1".equals(v)) finish(); });
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk CommunicationStar.apk
+          gh release create "apk-${GITHUB_RUN_NUMBER}" CommunicationStar.apk --title "Communication Star ${GITHUB_RUN_NUMBER}" --notes "APK"
